@@ -9,24 +9,57 @@
     nodes: "{{ nodes + ['k8s-worker-' ~ item] }}"
   loop: "{{ range(1, (workers_count | int) + 1) | list }}"
 
-- name: Launch or start Multipass VMs
-  ansible.builtin.shell: |
-    set -euo pipefail
-    if ! multipass info {{ item }} >/dev/null 2>&1; then
-      multipass launch {{ vm_ubuntu_release }} --name {{ item }} --cpus {{ vm_cpus }} --memory {{ vm_memory }} --disk {{ vm_disk }}
-      echo "CHANGED"
-    else
-      state="$(multipass info {{ item }} --format csv | awk -F, 'NR==2 {print $2}')"
-      if [ "$state" != "Running" ]; then
-        multipass start {{ item }}
-        echo "CHANGED"
-      fi
-    fi
-  args:
-    executable: /bin/bash
-  register: vm_launch
-  changed_when: "'CHANGED' in vm_launch.stdout"
+- name: Gather existing Multipass VMs
+  ansible.builtin.command:
+    argv:
+      - multipass
+      - list
+      - --format
+      - json
+  register: multipass_list_raw
+  changed_when: false
+
+- name: Initialize existing VM state map
+  ansible.builtin.set_fact:
+    existing_vm_states: {}
+
+- name: Record existing VM states
+  ansible.builtin.set_fact:
+    existing_vm_states: "{{ existing_vm_states | combine({item.name: item.state}) }}"
+  loop: "{{ (multipass_list_raw.stdout | from_json).list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.name in nodes
+
+- name: Launch missing Multipass VMs
+  ansible.builtin.command:
+    argv:
+      - multipass
+      - launch
+      - "{{ vm_ubuntu_release }}"
+      - --name
+      - "{{ item }}"
+      - --cpus
+      - "{{ vm_cpus | string }}"
+      - --memory
+      - "{{ vm_memory }}"
+      - --disk
+      - "{{ vm_disk }}"
   loop: "{{ nodes }}"
+  when: item not in existing_vm_states
+  changed_when: true
+
+- name: Start stopped Multipass VMs
+  ansible.builtin.command:
+    argv:
+      - multipass
+      - start
+      - "{{ item }}"
+  loop: "{{ nodes }}"
+  when:
+    - item in existing_vm_states
+    - existing_vm_states[item] != 'Running'
+  changed_when: true
 
 - name: Check if SSH key is already injected
   ansible.builtin.command:
@@ -78,23 +111,47 @@
         state: absent
       when: temp_key_file is defined and temp_key_file.path is defined
 
-- name: Get IP addresses from Multipass
+- name: Wait for all Multipass VMs to receive IPv4 addresses
   ansible.builtin.command:
     argv:
       - multipass
-      - info
-      - "{{ item }}"
+      - list
       - --format
-      - csv
-  register: vm_info_raw
+      - json
+  register: multipass_ips_raw
   changed_when: false
-  retries: 10
+  retries: 15
   delay: 3
   until: >-
-    vm_info_raw.rc == 0
-    and vm_info_raw.stdout_lines | length >= 2
-    and vm_info_raw.stdout_lines[1].split(',') | length >= 3
-    and (vm_info_raw.stdout_lines[1].split(',')[2] | trim) not in ['', 'N/A']
+    multipass_ips_raw.rc == 0
+    and ((multipass_ips_raw.stdout | from_json).list
+         | selectattr('name', 'in', nodes)
+         | selectattr('ipv4', 'defined')
+         | selectattr('ipv4')
+         | list
+         | length) == (nodes | length)
+
+- name: Initialize VM IPv4 map
+  ansible.builtin.set_fact:
+    vm_ips: {}
+
+- name: Record VM IPv4 addresses
+  ansible.builtin.set_fact:
+    vm_ips: "{{ vm_ips | combine({item.name: item.ipv4[0] | trim}) }}"
+  loop: "{{ (multipass_ips_raw.stdout | from_json).list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - item.name in nodes
+    - item.ipv4 is defined
+    - item.ipv4 | length > 0
+
+- name: Verify every node has a valid IPv4 address
+  ansible.builtin.assert:
+    that:
+      - item in vm_ips
+      - vm_ips[item] is match('^\d{1,3}(\.\d{1,3}){3}$')
+    fail_msg: "Node {{ item }} does not have a valid IPv4 address (got: {{ vm_ips.get(item, 'missing') }})"
   loop: "{{ nodes }}"
 
 - name: Generate inventory file
@@ -103,13 +160,13 @@
     mode: '0644'
     content: |
       [masters]
-      {% for res in vm_info_raw.results if 'master' in res.item %}
-      {{ res.item }} ansible_host={{ res.stdout_lines[1].split(',')[2] | trim }} ansible_user=ubuntu
+      {% for node in nodes if 'master' in node %}
+      {{ node }} ansible_host={{ vm_ips[node] }} ansible_user=ubuntu
       {% endfor %}
 
       [workers]
-      {% for res in vm_info_raw.results if 'worker' in res.item %}
-      {{ res.item }} ansible_host={{ res.stdout_lines[1].split(',')[2] | trim }} ansible_user=ubuntu
+      {% for node in nodes if 'worker' in node %}
+      {{ node }} ansible_host={{ vm_ips[node] }} ansible_user=ubuntu
       {% endfor %}
 
 - name: Refresh inventory to recognize new nodes
