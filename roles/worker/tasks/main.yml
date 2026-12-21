@@ -4,6 +4,7 @@
     path: /etc/kubernetes/kubelet.conf
   register: kubelet_conf
 
-- name: Join Worker to Cluster
-  ansible.builtin.shell: "{{ hostvars[groups['masters'][0]]['join_command'] }}"
+- name: Join worker to cluster
+  ansible.builtin.command: "{{ hostvars[groups['masters'][0]]['join_command'] }}"
   when: not kubelet_conf.stat.exists
+  changed_when: true

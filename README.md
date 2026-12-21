@@ -125,6 +125,8 @@ mac-k8s-lab/
 ├── destroy.sh                # Cluster cleanup script
 ├── site.yml                  # Main Ansible playbook
 ├── ansible.cfg               # Ansible configuration
+├── group_vars/
+│   └── all.yml               # Default cluster and VM settings
 ├── inventory.ini             # Hosts inventory (auto-generated)
 ├── cluster_vars.yml          # Cluster configuration (auto-generated)
 └── roles/                    # Ansible roles
@@ -153,8 +155,8 @@ The `ansible.cfg` file contains:
 - Inventory file path
 - SSH key checking disabled (for convenience in lab environments)
 
-### Customizing Node Names
-Edit `roles/infra/tasks/main.yml` to change VM naming or specifications.
+### Customizing Node Specs and Cluster Defaults
+Edit `group_vars/all.yml` to change VM sizing (`vm_cpus`, `vm_memory`, `vm_disk`), Ubuntu release, Pod CIDR (`pod_network_cidr`), Calico version, or SSH public key path. Edit `roles/infra/tasks/main.yml` to change VM naming.
 
 ## Usage
 
@@ -200,8 +202,8 @@ To completely remove the cluster and all VMs:
 This script will:
 1. Read the inventory file
 2. Confirm deletion with you
-3. Delete all Multipass VMs
-4. Preserve local configuration for reference
+3. Delete and purge all Multipass VMs
+4. Remove local generated configuration files (`inventory.ini` and `cluster_vars.yml`)
 
 ## Components Installed
 
@@ -263,7 +265,7 @@ ssh -i ~/.ssh/id_rsa ubuntu@192.168.64.29
 
 This is a **lab environment** for learning and testing. For production use:
 
-1. **Disable SSH key checking** in ansible.cfg (currently disabled for convenience)
+1. **Enable SSH key checking** in `ansible.cfg` (currently disabled for convenience)
 2. **Use proper RBAC** instead of admin kubeconfig everywhere
 3. **Enable TLS verification** for kubelet (currently disabled via --kubelet-insecure-tls)
 4. **Use network policies** to restrict traffic
@@ -302,7 +304,7 @@ Suggestions and improvements are welcome! Feel free to:
 A: The setup is designed for macOS with Multipass, but you can adapt it for Linux with appropriate VM management tools.
 
 **Q: How much resource does each VM use?**
-A: By default, Multipass allocates 1 CPU and 1GB RAM per VM. Adjust in `roles/infra/tasks/main.yml` as needed.
+A: By default, each VM is created with 2 CPUs, 2GB RAM, and 8GB disk. Adjust `vm_cpus`, `vm_memory`, and `vm_disk` in `group_vars/all.yml` as needed.
 
 **Q: Can I add more workers after initial setup?**
 A: Yes, modify `cluster_vars.yml` and run the setup script again. Existing nodes will be preserved.

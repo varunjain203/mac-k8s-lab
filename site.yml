@@ -6,17 +6,23 @@
   vars_files:
     - cluster_vars.yml
   vars:
-    ssh_key: "{{ lookup('file', '~/.ssh/id_rsa.pub') }}"
+    ssh_key: "{{ lookup('file', ssh_public_key_path) }}"
   roles:
     - infra
 
-- name: Install K8s on all nodes
+- name: Install Kubernetes on all nodes
   hosts: masters, workers
-  gather_facts: yes
+  gather_facts: false
   become: true
-  tasks:
-    - name: Ensure inventory is fresh
-      meta: refresh_inventory
+  vars_files:
+    - cluster_vars.yml
+  pre_tasks:
+    - name: Wait for SSH to become available
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+
+    - name: Gather facts from nodes
+      ansible.builtin.setup:
   roles:
     - common
 
@@ -38,20 +44,22 @@
   tasks:
     - name: Download Calico manifest
       ansible.builtin.get_url:
-        url: https://raw.githubusercontent.com/projectcalico/calico/v3.28.0/manifests/calico.yaml
+        url: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/calico.yaml"
         dest: /tmp/calico.yaml
+        mode: '0644'
 
-    - name: Update Calico pod CIDR to match kubeadm (10.244.0.0/16)
+    - name: Uncomment and set Calico pod CIDR to match kubeadm ({{ pod_network_cidr }})
       ansible.builtin.replace:
         path: /tmp/calico.yaml
-        regexp: '192\.168\.0\.0/16'
-        replace: '10.244.0.0/16'
+        regexp: '(?m)^([ \t]*)# (- name: CALICO_IPV4POOL_CIDR)\n([ \t]*)# (  value: ")[^"]*(")'
+        replace: '\1\2\n\3\4{{ pod_network_cidr }}\5'
 
     - name: Apply Calico manifest
       ansible.builtin.command: kubectl apply -f /tmp/calico.yaml
       environment:
         KUBECONFIG: /etc/kubernetes/admin.conf
-      changed_when: false
+      register: calico_apply
+      changed_when: "'created' in calico_apply.stdout or 'configured' in calico_apply.stdout"
 
 - name: Install Metrics Server
   hosts: masters[0]
@@ -61,20 +69,46 @@
       ansible.builtin.get_url:
         url: https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
         dest: /tmp/metrics-server.yaml
+        mode: '0644'
 
-    - name: Apply Metrics Server manifest with kubelet-insecure-tls flag
+    - name: Apply Metrics Server manifest
       ansible.builtin.command: kubectl apply -f /tmp/metrics-server.yaml
       environment:
         KUBECONFIG: /etc/kubernetes/admin.conf
-      changed_when: false
+      register: metrics_apply
+      changed_when: "'created' in metrics_apply.stdout or 'configured' in metrics_apply.stdout"
 
-    - name: Update Metrics Server deployment with --kubelet-insecure-tls flag
-      ansible.builtin.command: |
-        kubectl patch deployment metrics-server -n kube-system \
-        --type='json' -p='[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"}]'
+    - name: Check existing Metrics Server container args
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - deployment
+          - metrics-server
+          - -n
+          - kube-system
+          - -o
+          - "jsonpath={.spec.template.spec.containers[0].args}"
       environment:
         KUBECONFIG: /etc/kubernetes/admin.conf
+      register: metrics_args
       changed_when: false
+
+    - name: Add --kubelet-insecure-tls flag to Metrics Server deployment
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - patch
+          - deployment
+          - metrics-server
+          - -n
+          - kube-system
+          - --type=json
+          - '-p=[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"}]'
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      when: "'--kubelet-insecure-tls' not in metrics_args.stdout"
+      changed_when: true
 
 - name: Configure local kubectl
   hosts: masters[0]
@@ -86,13 +120,20 @@
       ansible.builtin.file:
         path: "{{ lookup('env', 'HOME') }}/.kube"
         state: directory
-        mode: '0755'
+        mode: '0700'
 
     - name: Fetch kubeconfig from master
       ansible.builtin.fetch:
         src: /etc/kubernetes/admin.conf
         dest: "{{ lookup('env', 'HOME') }}/.kube/config"
-        flat: yes
+        flat: true
+
+    - name: Restrict permissions on local kubeconfig
+      delegate_to: localhost
+      become: false
+      ansible.builtin.file:
+        path: "{{ lookup('env', 'HOME') }}/.kube/config"
+        mode: '0600'
 
 - name: Display Multipass Cluster Status
   hosts: localhost

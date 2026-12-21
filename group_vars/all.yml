@@ -1,0 +1,8 @@
+---
+pod_network_cidr: "10.244.0.0/16"
+calico_version: "v3.28.0"
+vm_ubuntu_release: "22.04"
+vm_cpus: 2
+vm_memory: "2G"
+vm_disk: "8G"
+ssh_public_key_path: "~/.ssh/id_rsa.pub"

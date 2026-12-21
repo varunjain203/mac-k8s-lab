@@ -1,62 +1,116 @@
 ---
-- name: Create List of Nodes
+- name: Initialize node list with master
   ansible.builtin.set_fact:
-    nodes: |
-      {% set n = ['k8s-master-1'] %}
-      {% for i in range(1, workers_count | int + 1) %}
-      {%   set _ = n.append('k8s-worker-' ~ i) %}
-      {% endfor %}
-      {{ n }}
+    nodes:
+      - k8s-master-1
 
-- name: Launch or Start Multipass VMs
+- name: Append worker nodes to node list
+  ansible.builtin.set_fact:
+    nodes: "{{ nodes + ['k8s-worker-' ~ item] }}"
+  loop: "{{ range(1, (workers_count | int) + 1) | list }}"
+
+- name: Launch or start Multipass VMs
   ansible.builtin.shell: |
+    set -euo pipefail
     if ! multipass info {{ item }} >/dev/null 2>&1; then
-      multipass launch 22.04 --name {{ item }} --cpus 2 --memory 2G --disk 8G
+      multipass launch {{ vm_ubuntu_release }} --name {{ item }} --cpus {{ vm_cpus }} --memory {{ vm_memory }} --disk {{ vm_disk }}
+      echo "CHANGED"
     else
-      multipass start {{ item }} || true
+      state="$(multipass info {{ item }} --format csv | awk -F, 'NR==2 {print $2}')"
+      if [ "$state" != "Running" ]; then
+        multipass start {{ item }}
+        echo "CHANGED"
+      fi
     fi
+  args:
+    executable: /bin/bash
+  register: vm_launch
+  changed_when: "'CHANGED' in vm_launch.stdout"
   loop: "{{ nodes }}"
 
 - name: Check if SSH key is already injected
-  ansible.builtin.shell: "multipass exec {{ item }} -- grep -q '{{ ssh_key.split(' ')[1] }}' ~/.ssh/authorized_keys"
+  ansible.builtin.command:
+    argv:
+      - multipass
+      - exec
+      - "{{ item }}"
+      - '--'
+      - grep
+      - -qF
+      - "{{ (ssh_key | trim).split(' ')[1] }}"
+      - /home/ubuntu/.ssh/authorized_keys
   register: key_check
   failed_when: false
   changed_when: false
   loop: "{{ nodes }}"
 
-- name: Inject SSH Keys if missing
-  ansible.builtin.shell: |
-    echo "{{ ssh_key }}" > /tmp/k8s_key.pub
-    multipass transfer /tmp/k8s_key.pub {{ item }}:/home/ubuntu/new_key.pub
-    multipass exec {{ item }} -- bash -c "mkdir -p ~/.ssh && cat ~/new_key.pub >> ~/.ssh/authorized_keys && rm ~/new_key.pub"
-  loop: "{{ nodes }}"
-  loop_control:
-    index_var: idx
-  when: key_check.results[idx].rc != 0
+- name: Inject SSH key on nodes missing it
+  when: key_check.results | selectattr('rc', 'ne', 0) | list | length > 0
+  block:
+    - name: Create temporary public key file
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .pub
+      register: temp_key_file
+
+    - name: Write public key to temporary file
+      ansible.builtin.copy:
+        content: "{{ ssh_key | trim }}\n"
+        dest: "{{ temp_key_file.path }}"
+        mode: '0600'
+
+    - name: Transfer and authorize SSH key on nodes
+      ansible.builtin.shell: |
+        set -euo pipefail
+        multipass transfer {{ temp_key_file.path | quote }} {{ item.item }}:/home/ubuntu/new_key.pub
+        multipass exec {{ item.item }} -- bash -c "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat ~/new_key.pub >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && rm -f ~/new_key.pub"
+      args:
+        executable: /bin/bash
+      loop: "{{ key_check.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.rc != 0
+      changed_when: true
+  always:
+    - name: Remove temporary public key file
+      ansible.builtin.file:
+        path: "{{ temp_key_file.path }}"
+        state: absent
+      when: temp_key_file is defined and temp_key_file.path is defined
 
 - name: Get IP addresses from Multipass
-  ansible.builtin.shell: multipass info {{ item }} --format csv | awk -F, 'NR==2 {print $3}'
-  register: vm_ips_raw
+  ansible.builtin.command:
+    argv:
+      - multipass
+      - info
+      - "{{ item }}"
+      - --format
+      - csv
+  register: vm_info_raw
+  changed_when: false
+  retries: 10
+  delay: 3
+  until: >-
+    vm_info_raw.rc == 0
+    and vm_info_raw.stdout_lines | length >= 2
+    and vm_info_raw.stdout_lines[1].split(',') | length >= 3
+    and (vm_info_raw.stdout_lines[1].split(',')[2] | trim) not in ['', 'N/A']
   loop: "{{ nodes }}"
 
-- name: Generate Inventory File
+- name: Generate inventory file
   ansible.builtin.copy:
     dest: "./inventory.ini"
+    mode: '0644'
     content: |
       [masters]
-      {% for res in vm_ips_raw.results %}
-      {% if 'master' in res.item %}
-      {{ res.item }} ansible_host={{ res.stdout }} ansible_user=ubuntu
-      {% endif %}
+      {% for res in vm_info_raw.results if 'master' in res.item %}
+      {{ res.item }} ansible_host={{ res.stdout_lines[1].split(',')[2] | trim }} ansible_user=ubuntu
       {% endfor %}
 
       [workers]
-      {% for res in vm_ips_raw.results %}
-      {% if 'worker' in res.item %}
-      {{ res.item }} ansible_host={{ res.stdout }} ansible_user=ubuntu
-      {% endif %}
+      {% for res in vm_info_raw.results if 'worker' in res.item %}
+      {{ res.item }} ansible_host={{ res.stdout_lines[1].split(',')[2] | trim }} ansible_user=ubuntu
       {% endfor %}
 
 - name: Refresh inventory to recognize new nodes
   ansible.builtin.meta: refresh_inventory
-

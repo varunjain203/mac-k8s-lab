@@ -1,4 +1,5 @@
 *.ini
+cluster_vars.yml
 id_rsa.pub
 .env
 *.log

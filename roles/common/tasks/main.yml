@@ -12,6 +12,7 @@
 - name: Ensure kernel modules load on boot
   ansible.builtin.copy:
     dest: /etc/modules-load.d/k8s.conf
+    mode: '0644'
     content: |
       overlay
       br_netfilter
@@ -29,7 +30,7 @@
     value: "{{ item.value }}"
     sysctl_file: /etc/sysctl.d/k8s.conf
     state: present
-    reload: yes
+    reload: true
   loop:
     - { name: 'net.bridge.bridge-nf-call-iptables', value: '1' }
     - { name: 'net.bridge.bridge-nf-call-ip6tables', value: '1' }
@@ -45,38 +46,74 @@
       - gpg
       - conntrack
     state: present
-    update_cache: yes
+    update_cache: true
+    cache_valid_time: 3600
 
-- name: Download Kubernetes apt key
-  ansible.builtin.get_url:
-    url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/Release.key"
-    dest: /tmp/k8s-release.key
-    mode: '0644'
+- name: Ensure apt keyrings directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
 
-- name: Dearmor Kubernetes apt key
-  ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/k8s-release.key
-  args:
-    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+- name: Check if Kubernetes apt keyring exists
+  ansible.builtin.stat:
+    path: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+  register: k8s_keyring
 
-- name: Add Kubernetes Repository
+- name: Install Kubernetes apt keyring
+  when: not k8s_keyring.stat.exists
+  block:
+    - name: Download Kubernetes apt key
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/Release.key"
+        dest: /tmp/k8s-release.key
+        mode: '0644'
+
+    - name: Dearmor Kubernetes apt key
+      ansible.builtin.command:
+        argv:
+          - gpg
+          - --dearmor
+          - --yes
+          - -o
+          - /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+          - /tmp/k8s-release.key
+      changed_when: true
+  always:
+    - name: Remove temporary Kubernetes apt key
+      ansible.builtin.file:
+        path: /tmp/k8s-release.key
+        state: absent
+
+- name: Add Kubernetes repository
   ansible.builtin.apt_repository:
     repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/ /"
     state: present
     filename: kubernetes
 
-- name: Install K8s Tools
+- name: Install Kubernetes tools
   ansible.builtin.apt:
     name:
       - kubelet
       - kubeadm
       - kubectl
     state: present
-    update_cache: yes
+    update_cache: true
+
+- name: Hold Kubernetes packages to prevent unintended upgrades
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop:
+    - kubelet
+    - kubeadm
+    - kubectl
 
 - name: Create containerd config directory
   ansible.builtin.file:
     path: /etc/containerd
     state: directory
+    mode: '0755'
 
 - name: Generate default containerd config
   ansible.builtin.shell: containerd config default > /etc/containerd/config.toml
@@ -86,8 +123,8 @@
 - name: Set SystemdCgroup for containerd
   ansible.builtin.replace:
     path: /etc/containerd/config.toml
-    regexp: 'SystemdCgroup = false'
-    replace: 'SystemdCgroup = true'
+    regexp: '^([ \t]*)SystemdCgroup = false$'
+    replace: '\1SystemdCgroup = true'
   register: containerd_config
 
 - name: Restart containerd
@@ -96,11 +133,11 @@
     state: restarted
   when: containerd_config.changed
 
-- name: Enable Services
+- name: Enable and start services
   ansible.builtin.service:
     name: "{{ item }}"
     state: started
-    enabled: yes
+    enabled: true
   loop:
     - containerd
     - kubelet
